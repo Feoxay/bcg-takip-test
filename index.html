@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="UTF-8">
+<meta name="robots" content="noindex, nofollow">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#0f4c81">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="BCG Takip">
+<title>BCG Takip — NMIBC karar destek</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+<div style="background:#d97706;color:#fff;text-align:center;padding:6px 10px;font:600 14px/1.3 system-ui,sans-serif">TEST SÜRÜMÜ — Gerçek hasta bilgisi girmeyin. Veriler yalnız bu telefonda saklanır.</div>
+
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand">
+      <img class="brand-icon" src="icons/icon.svg" alt="" width="40" height="40">
+      <div>
+        <div class="brand-title">BCG Takip — NMIBC</div>
+        <div id="backup-status" class="offline-badge admin-only">Veriler bu tarayıcıda saklanır</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span id="who" class="who"></span>
+      <button class="btn-top admin-only" data-action="backup">Yedek indir</button>
+      <button class="btn-top admin-only" data-action="restore">Yedekten yükle</button>
+      <input type="file" id="restore-input" accept=".json,application/json" hidden>
+      <button class="btn-top" data-action="help">Yardım</button>
+      <button class="btn-top session-only" data-action="logout">Çıkış</button>
+    </div>
+  </div>
+</header>
+
+<nav class="nav-bar doctor-only" aria-label="Ana bölümler">
+  <div class="nav-inner" role="tablist">
+    <button id="tab-doctor" role="tab" class="nav-tab active" data-action="tab" data-id="doctor">Doktor paneli</button>
+    <button id="tab-eau" role="tab" class="nav-tab" data-action="tab" data-id="eau">Kılavuz sihirbazı</button>
+    <button id="tab-patient" role="tab" class="nav-tab" data-action="tab" data-id="patient">Hasta ekranı önizleme</button>
+  </div>
+</nav>
+
+<div class="disclaimer no-print doctor-only">
+  Klinik karar destek aracıdır; tanı veya tedavi kararının yerini almaz. Protokol aralıkları EAU NMIBC kılavuzuna göre hazırlanmıştır ve kullanılmadan önce güncel kılavuz metniyle doğrulanmalıdır.
+</div>
+
+<main id="app-root" class="container" aria-live="polite"></main>
+
+<!-- Yeni hasta -->
+<div id="modal-new-patient" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="np-h">
+  <div class="modal-box">
+    <div class="modal-header"><h3 id="np-h">Yeni hasta ve şema</h3><button type="button" class="modal-x" data-close="modal-new-patient" aria-label="Kapat">&times;</button></div>
+    <form id="form-new-patient" novalidate>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label" for="np-name">Baş harfler / takma ad *</label><input id="np-name" name="name" class="form-control" required maxlength="40" placeholder="Örn: H.T." autocomplete="off"></div>
+        <div class="form-group"><label class="form-label" for="np-age">Yaş</label><input id="np-age" name="age" type="number" min="18" max="110" class="form-control"></div>
+      </div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label" for="np-code">Hasta kodu (boşsa otomatik)</label><input id="np-code" name="accessCode" class="form-control" maxlength="15" style="text-transform:uppercase"></div>
+        <div class="form-group"><label class="form-label" for="np-stage">Patoloji / evre *</label><select id="np-stage" name="stageGrade" class="form-control"></select></div>
+      </div>
+      <details id="risk-helper" class="form-box mb-3">
+        <summary class="font-bold text-sm">Risk grubu önerisi (isteğe bağlı)</summary>
+        <p class="text-xs text-muted mt-2">Sistem yalnız öneri verir. Risk grubunu aşağıda siz seçersiniz.</p>
+        <div class="form-row mt-2">
+          <div class="form-group"><label class="form-label" for="rh-stage">Evre</label><select id="rh-stage" class="form-control" data-rh><option value="Ta">Ta</option><option value="T1">T1</option><option value="CIS">Yalnız CIS (primer)</option></select></div>
+          <div class="form-group"><label class="form-label" for="rh-grade">Derece (WHO 2004/2022)</label><select id="rh-grade" class="form-control" data-rh><option value="LG">Düşük derece (LG)</option><option value="HG">Yüksek derece (HG)</option></select></div>
+        </div>
+        <label class="check"><input type="checkbox" id="rh-cis" data-rh> Eşlik eden CIS</label>
+        <label class="check"><input type="checkbox" id="rh-age" data-rh> Yaş &gt; 70</label>
+        <label class="check"><input type="checkbox" id="rh-multi" data-rh> Çoklu papiller tümör</label>
+        <label class="check"><input type="checkbox" id="rh-large" data-rh> Tümör çapı ≥ 3 cm</label>
+        <label class="check"><input type="checkbox" id="rh-aggr" data-rh> Varyant histoloji / lenfovasküler invazyon / prostatik üretrada CIS</label>
+        <label class="check"><input type="checkbox" id="rh-rec" data-rh> Nüks tümör (primer değil)</label>
+        <div id="rh-out" class="mt-2"></div>
+      </details>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label" for="np-risk">EAU risk grubu *</label>
+          <select id="np-risk" name="riskGroup" class="form-control" required>
+            <option value="" selected disabled>— Doktor seçer —</option>
+            <option value="low">Düşük risk (yalnız sistoskopi takibi)</option>
+            <option value="intermediate">Orta risk (1 yıl BCG + takip)</option>
+            <option value="high">Yüksek risk (3 yıl BCG + sıkı takip)</option>
+            <option value="very_high">Çok yüksek risk (sistektomiyi değerlendir; mesane koruyucu yolda 3 yıl BCG)</option>
+          </select>
+        </div>
+        <div class="form-group"><label class="form-label" for="np-turb">TURB tarihi *</label><input id="np-turb" name="turbDate" type="date" class="form-control" required></div>
+      </div>
+      <div class="form-box">
+        <label class="check"><input type="checkbox" name="needsReTurb" checked> Re-TURB gerekli (inkomplet rezeksiyon / kas dokusu yok / T1)</label>
+        <label class="form-label mt-2" for="np-rew">Re-TURB, TURB'den kaç hafta sonra?</label>
+        <select id="np-rew" name="reTurbWeeks" class="form-control" style="max-width:140px"><option>2</option><option>3</option><option selected>4</option><option>5</option><option>6</option></select>
+        <label class="check mt-2"><input type="checkbox" name="prevChemo"> Önceki intravezikal kemoterapi öyküsü</label>
+      </div>
+      <div class="form-group mt-2"><label id="np-start-label" class="form-label" for="np-start">BCG indüksiyon başlangıç tarihi *</label><input id="np-start" name="startDate" type="date" class="form-control" required>
+        <p class="text-xs text-muted mt-2">Otomatik öneri: re-TURB (veya TURB) + 14 gün. Değiştirebilirsiniz.</p></div>
+      <div id="np-warnings"></div>
+      <p class="text-xs text-muted mb-3">Her idame döneminde önce sistoskopi, 7 gün sonra idame dozu 1/3, ardından haftalık 2/3 ve 3/3 planlanır.</p>
+      <div class="flex-between"><button type="button" class="btn btn-outline" data-close="modal-new-patient">İptal</button><button class="btn btn-primary">Kaydet ve şemayı oluştur</button></div>
+    </form>
+  </div>
+</div>
+
+<!-- İşlem düzenle -->
+<div id="modal-edit-event" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ee-title">
+  <div class="modal-box" style="max-width:490px">
+    <div class="modal-header"><h3 id="ee-title">İşlem</h3><button type="button" class="modal-x" data-close="modal-edit-event" aria-label="Kapat">&times;</button></div>
+    <form id="form-edit-event">
+      <input type="hidden" id="ee-id">
+      <div class="form-group"><label class="form-label" for="ee-date">Tarih</label><input type="date" id="ee-date" class="form-control" required></div>
+      <label class="check mb-3"><input type="checkbox" id="ee-shift"> Sonraki bekleyen işlemleri de aynı gün farkı kadar kaydır</label>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label" for="ee-status">Durum</label>
+          <select id="ee-status" class="form-control"><option value="planned">Planlandı</option><option value="completed">Tamamlandı</option><option value="delayed">Ertelendi</option><option value="cancelled">İptal</option></select></div>
+        <div class="form-group"><label class="form-label" for="ee-result">Sonuç</label>
+          <select id="ee-result" class="form-control"><option value="">Belirtilmedi</option><option value="done">Yapıldı</option><option value="negative">Temiz / negatif</option><option value="suspect">Şüpheli</option><option value="positive">Pozitif / nüks</option><option value="pos_cytology">Pozitif sitoloji (tümör yok)</option></select></div>
+      </div>
+      <p id="ee-result-hint" class="text-xs text-muted mb-2"></p>
+      <div class="form-group"><label class="form-label" for="ee-note">Not / bulgu</label><textarea id="ee-note" rows="3" class="form-control"></textarea></div>
+      <div class="flex-between"><button type="button" class="btn btn-danger btn-sm" data-action="delete-event">Sil</button>
+        <div class="flex-center"><button type="button" class="btn btn-outline btn-sm" data-close="modal-edit-event">Vazgeç</button><button class="btn btn-primary btn-sm">Kaydet</button></div></div>
+    </form>
+  </div>
+</div>
+
+<!-- Ek işlem -->
+<div id="modal-add-event" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ae-h">
+  <div class="modal-box" style="max-width:460px">
+    <div class="modal-header"><h3 id="ae-h">Ek işlem / kontrol</h3><button type="button" class="modal-x" data-close="modal-add-event" aria-label="Kapat">&times;</button></div>
+    <form id="form-add-event">
+      <div class="form-group"><label class="form-label" for="ae-title">İşlem adı *</label><input id="ae-title" name="title" class="form-control" required maxlength="120"></div>
+      <div class="form-row">
+        <div class="form-group"><label class="form-label" for="ae-kind">Tür</label><select id="ae-kind" name="kind" class="form-control">
+          <option value="cys">Sistoskopi / sitoloji</option><option value="imaging">Görüntüleme</option><option value="bcg_ind">BCG indüksiyon</option><option value="bcg_mnt">BCG idame</option><option value="returb">Re-TURB</option><option value="other">Diğer</option></select></div>
+        <div class="form-group"><label class="form-label" for="ae-date">Tarih *</label><input id="ae-date" name="date" type="date" class="form-control" required></div>
+      </div>
+      <div class="form-group"><label class="form-label" for="ae-note">Not</label><input id="ae-note" name="note" class="form-control"></div>
+      <div class="flex-between"><button type="button" class="btn btn-outline btn-sm" data-close="modal-add-event">İptal</button><button class="btn btn-primary btn-sm">Ekle</button></div>
+    </form>
+  </div>
+</div>
+
+<!-- Yan etki kaydı -->
+<div id="modal-symptom" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="sy-h">
+  <div class="modal-box" style="max-width:480px">
+    <div class="modal-header"><h3 id="sy-h">Yan etki kaydı</h3><button type="button" class="modal-x" data-close="modal-symptom" aria-label="Kapat">&times;</button></div>
+    <form id="form-symptom">
+      <div class="form-row">
+        <div class="form-group"><label class="form-label" for="sy-date">Tarih</label><input id="sy-date" name="date" type="date" class="form-control"></div>
+        <div class="form-group"><label class="form-label" for="sy-src">Kaynak</label><select id="sy-src" name="source" class="form-control"><option>Telefon</option><option>Muayene</option><option>Hemşire</option><option>Mesaj</option></select></div>
+      </div>
+      <div id="sym-list"></div>
+      <label class="form-label mt-2" for="sy-note">Not</label><textarea id="sy-note" name="note" rows="2" class="form-control mb-3"></textarea>
+      <div class="flex-between"><button type="button" class="btn btn-outline btn-sm" data-close="modal-symptom">İptal</button><button class="btn btn-primary btn-sm">Kaydet</button></div>
+    </form>
+  </div>
+</div>
+
+<!-- Yardım -->
+<div id="modal-help" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="hp-h">
+  <div class="modal-box" style="max-width:540px">
+    <div class="modal-header"><h3 id="hp-h">Kullanım ve veri güvenliği</h3><button type="button" class="modal-x" data-close="modal-help" aria-label="Kapat">&times;</button></div>
+    <div class="text-sm help">
+      <p><strong>Profiller (prototip):</strong> Yönetici doktor hesaplarını açar, klinik ayarlarını, yedekleri ve hasta devrini yönetir; hasta tıbbi kayıtlarını göremez. Doktorlar kendi PIN'leriyle girer ve yalnız kendi hastalarını görür. Hastalar doktorun verdiği kod ve PIN ile girer; takvimini görür, belirti bildirir, erteleme isteği ve mesaj gönderir. Bu sürümde herkes aynı tarayıcıyı kullandığı için bu ayrım bir demodur; gerçek kullanım için sunucu gerekir.</p>
+      <p><strong>Veriler nerede?</strong> Yalnız bu bilgisayardaki bu tarayıcıda. Sunucuya gönderilmez. Tarayıcı verisini silmek veya başka bilgisayar kullanmak kayıtları göstermez; bu yüzden yönetici düzenli olarak yedek almalıdır.</p>
+      <p><strong>Kişisel veri:</strong> Hasta adı yerine baş harf veya takma ad kullanın. Yedek dosyası sağlık verisi içerir; şifreli bir klasörde saklayın, e-posta veya WhatsApp ile göndermeyin.</p>
+      <p><strong>Takvim dosyası:</strong> Hastanın bekleyen randevularını hatırlatıcılı olarak telefon takvimine ekler. Dosyada ad yazmaz, yalnız hasta kodu yazar.</p>
+      <p><strong>Telefona ekleme:</strong> Uygulama bir web sunucusundan (https) açıldığında "Ana ekrana ekle" ile kurulabilir ve çevrimdışı çalışır. Dosyaya çift tıklayarak açıldığında da çalışır ama kurulamaz.</p>
+    </div>
+    <div class="mt-3" style="text-align:right"><button class="btn btn-primary btn-sm" data-close="modal-help">Tamam</button></div>
+  </div>
+</div>
+
+<!-- Bilgi -->
+<div id="modal-info" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="info-title">
+  <div class="modal-box" style="max-width:440px">
+    <div class="modal-header"><h3 id="info-title">Bilgi</h3><button type="button" class="modal-x" data-close="modal-info" aria-label="Kapat">&times;</button></div>
+    <div id="info-body"></div>
+    <div class="mt-3 no-print" style="text-align:right"><button class="btn btn-outline btn-sm" data-action="print-card">Kartı yazdır</button> <button class="btn btn-primary btn-sm" data-close="modal-info">Tamam</button></div>
+  </div>
+</div>
+
+<!-- Hasta: erteleme isteği -->
+<div id="modal-request" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="rq-h">
+  <div class="modal-box" style="max-width:420px">
+    <div class="modal-header"><h3 id="rq-h">Randevu erteleme isteği</h3><button type="button" class="modal-x" data-close="modal-request" aria-label="Kapat">&times;</button></div>
+    <form id="form-request">
+      <input type="hidden" name="eventId">
+      <p id="rq-title" class="text-sm mb-3"></p>
+      <div class="form-group"><label class="form-label" for="rq-date">İstediğiniz tarih *</label><input id="rq-date" name="date" type="date" class="form-control" required></div>
+      <div class="form-group"><label class="form-label" for="rq-reason">Neden?</label><textarea id="rq-reason" name="reason" rows="2" class="form-control" maxlength="1000"></textarea></div>
+      <p class="text-xs text-muted mb-3">Doktorunuz onaylayana kadar mevcut randevu tarihi geçerlidir. BCG ve kontrol aralıkları tedavinin etkisi için önemlidir.</p>
+      <div class="flex-between"><button type="button" class="btn btn-outline btn-sm" data-close="modal-request">Vazgeç</button><button class="btn btn-primary btn-sm">İsteği gönder</button></div>
+    </form>
+  </div>
+</div>
+
+<!-- Doktor: isteği yanıtla -->
+<div id="modal-answer" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ans-title">
+  <div class="modal-box" style="max-width:420px">
+    <div class="modal-header"><h3 id="ans-title">İstek</h3><button type="button" class="modal-x" data-close="modal-answer" aria-label="Kapat">&times;</button></div>
+    <form id="form-answer">
+      <input type="hidden" name="reqId"><input type="hidden" name="approve">
+      <div class="form-group"><label id="ans-label" class="form-label" for="ans-text">Not</label><textarea id="ans-text" name="answer" rows="2" class="form-control" maxlength="500"></textarea></div>
+      <div class="flex-between"><button type="button" class="btn btn-outline btn-sm" data-close="modal-answer">Vazgeç</button><button class="btn btn-primary btn-sm">Kaydet</button></div>
+    </form>
+  </div>
+</div>
+
+<!-- Onay -->
+<div id="modal-confirm" class="modal-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="cf-title">
+  <div class="modal-box" style="max-width:400px">
+    <h3 id="cf-title">Onay</h3>
+    <p id="cf-msg" class="text-sm text-muted mb-3 mt-2"></p>
+    <div class="flex-between"><button class="btn btn-outline btn-sm" data-close="modal-confirm">Vazgeç</button><button id="cf-ok" class="btn btn-danger btn-sm">Onayla</button></div>
+  </div>
+</div>
+
+<div id="toast-wrap" class="toast-wrap" aria-live="assertive"></div>
+
+<script src="js/dates.js"></script>
+<script src="js/protocols.js"></script>
+<script src="js/eau.js"></script>
+<script src="js/ics.js"></script>
+<script src="js/storage.js"></script>
+<script src="js/roles.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
