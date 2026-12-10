@@ -4,8 +4,17 @@
   const D = (typeof module !== 'undefined' && module.exports) ? require('./dates.js') : root.Dates;
   const cryptoObj = (typeof crypto !== 'undefined' && crypto.subtle) ? crypto : (typeof require !== 'undefined' ? require('node:crypto').webcrypto : null);
 
-  const STORAGE_KEY = 'urobcg_takip_v3';
-  const LEGACY_KEY = 'urobcg_eau2026_v2_offline';
+  // Test kopyası (scripts/test-yayinla.js) <meta name="bcg-depo-oneki" content="test_"> ekler; böylece aynı
+  // github.io kökenindeki başka bir sürümle veri karışmaz (G-17). Asıl uygulamada önek boştur.
+  const KEY_PREFIX = (function () {
+    try {
+      const m = root.document && root.document.querySelector('meta[name="bcg-depo-oneki"]');
+      const v = m ? String(m.getAttribute('content') || '') : '';
+      return /^[a-z0-9_]{0,20}$/.test(v) ? v : '';
+    } catch (e) { return ''; }
+  })();
+  const STORAGE_KEY = KEY_PREFIX + 'urobcg_takip_v3';
+  const LEGACY_KEY = KEY_PREFIX + 'urobcg_eau2026_v2_offline';
   const SCHEMA_VERSION = 4;
 
   const KINDS = ['returb', 'bcg_ind', 'bcg_mnt', 'cys', 'imaging', 'other'];
@@ -76,6 +85,12 @@
   function sanitizeAdmin(a) {
     if (!a || !a.id || !a.name) throw new Error('Admin kaydı eksik');
     return { id: str(a.id, 80), name: str(a.name, 80), pinHash: str(a.pinHash, 128) };
+  }
+  /** Klinik ayarları: yalnız bilinen üç alan, metin olarak (G-10). */
+  function sanitizeSettings(o) {
+    const s = o && typeof o === 'object' ? o : {};
+    const own = (k) => Object.prototype.hasOwnProperty.call(s, k) && typeof s[k] === 'string' ? s[k] : '';
+    return { clinicName: own('clinicName').slice(0, 80), clinicPhone: own('clinicPhone').slice(0, 30), guideText: own('guideText').slice(0, 8000) };
   }
   function sanitizeAudit(list) {
     return (Array.isArray(list) ? list : []).slice(0, 1000).map((e) => ({ at: str(e.at, 30), actor: str(e.actor, 120), action: str(e.action, 60), detail: str(e.detail, 300) }));
@@ -188,7 +203,7 @@
     storage.setItem(STORAGE_KEY, JSON.stringify({ schemaVersion: SCHEMA_VERSION, admins: data.admins || [], doctors: data.doctors || [], audit: data.audit || [], patients: data.patients, lastBackupAt: data.lastBackupAt || null }));
   }
 
-  const api = { MIN_BACKUP_PASSWORD, isEncryptedBackup, encryptBackup, decryptBackup, LIMITS, planAdmins, mergeAudit, STORAGE_KEY, SCHEMA_VERSION, sanitizePatient, sanitizeDoctor, sanitizeAdmin, parseBackup, parseBackupFull, makeBackup, load, safeLoad, save, migrateEvent };
+  const api = { KEY_PREFIX, sanitizeSettings, MIN_BACKUP_PASSWORD, isEncryptedBackup, encryptBackup, decryptBackup, LIMITS, planAdmins, mergeAudit, STORAGE_KEY, SCHEMA_VERSION, sanitizePatient, sanitizeDoctor, sanitizeAdmin, parseBackup, parseBackupFull, makeBackup, load, safeLoad, save, migrateEvent };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Store = api;
 })(typeof self !== 'undefined' ? self : this);

@@ -7,10 +7,10 @@
     return;
   }
   const D = window.Dates, P = window.Protocols, E = window.Eau, S = window.Store, I = window.Ics, R = window.Roles;
-  const SETTINGS_KEY = 'urobcg_takip_settings';
-  const SESSION_KEY = 'urobcg_takip_session';
-  const LOCK_KEY = 'urobcg_takip_giris_kilidi';
-  const ACTIVITY_KEY = 'urobcg_takip_son_islem';
+  const SETTINGS_KEY = S.KEY_PREFIX + 'urobcg_takip_settings';
+  const SESSION_KEY = S.KEY_PREFIX + 'urobcg_takip_session';
+  const LOCK_KEY = S.KEY_PREFIX + 'urobcg_takip_giris_kilidi';
+  const ACTIVITY_KEY = S.KEY_PREFIX + 'urobcg_takip_son_islem';
 
   // ---------- Yardımcılar ----------
   const $ = (id) => document.getElementById(id);
@@ -141,7 +141,7 @@
     catch (e) { toast('Kayıt yapılamadı: ' + e.message, 'err'); }
   }
   function boot() {
-    try { state.settings = Object.assign(state.settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) { /* yok say */ }
+    try { state.settings = S.sanitizeSettings(JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) { /* yok say */ }
     const res = S.safeLoad(localStorage, new Date().toISOString());
     if (res.error) {
       // Bozuk veri: hiçbir şey kaydetme, kurulum ekranını gösterme (G-02)
@@ -254,19 +254,19 @@
     const doctorBox = docs.length
       ? '<form id="form-login-doctor"><label class="form-label" for="ld-doc">Doktor</label><select id="ld-doc" name="doctor" class="form-control mb-2">' +
           docs.map((d) => '<option value="' + esc(d.id) + '">' + esc(d.name) + '</option>').join('') + '</select>' +
-          '<label class="form-label" for="ld-pin">PIN</label><input id="ld-pin" name="pin" type="password" inputmode="numeric" autocomplete="current-password" class="form-control mb-3" required>' +
+          '<label class="form-label" for="ld-pin">PIN</label><input id="ld-pin" name="pin" type="password" inputmode="numeric" autocomplete="off" class="form-control mb-3" required>' +
           '<button class="btn btn-primary w-full">Giriş yap</button></form>'
       : '<p class="text-sm text-muted">Henüz doktor hesabı yok. Doktor hesaplarını yönetici açar.</p>';
     return '<div class="login-wrap">' + proto +
       '<div class="grid grid-2"><div class="card"><h2 class="card-title">Doktor girişi</h2>' + doctorBox + '</div>' +
       '<div class="card"><h2 class="card-title">Hasta girişi</h2><form id="form-login-patient">' +
         '<label class="form-label" for="lp-code">Hasta kodu</label><input id="lp-code" name="code" class="form-control mb-2" style="text-transform:uppercase" autocomplete="username" required>' +
-        '<label class="form-label" for="lp-pin">PIN</label><input id="lp-pin" name="pin" type="password" inputmode="numeric" autocomplete="current-password" class="form-control mb-3" required>' +
+        '<label class="form-label" for="lp-pin">PIN</label><input id="lp-pin" name="pin" type="password" inputmode="numeric" autocomplete="off" class="form-control mb-3" required>' +
         '<button class="btn btn-accent w-full">Giriş yap</button></form>' +
         '<p class="text-xs text-muted mt-2">Kodunuzu ve ilk PIN\'inizi doktorunuz verir.</p></div></div>' +
       '<details class="card mt-3"><summary class="text-sm font-bold">Yönetici girişi</summary><form id="form-login-admin" class="mt-2">' +
         '<label class="form-label" for="la-admin">Yönetici</label><select id="la-admin" name="admin" class="form-control mb-2">' + state.admins.map((a) => '<option value="' + esc(a.id) + '">' + esc(a.name) + '</option>').join('') + '</select>' +
-        '<label class="form-label" for="la-pin">PIN</label><input id="la-pin" name="pin" type="password" inputmode="numeric" autocomplete="current-password" class="form-control mb-3" required>' +
+        '<label class="form-label" for="la-pin">PIN</label><input id="la-pin" name="pin" type="password" inputmode="numeric" autocomplete="off" class="form-control mb-3" required>' +
         '<button class="btn btn-outline w-full">Yönetici olarak gir</button></form></details></div>';
   }
 

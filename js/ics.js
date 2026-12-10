@@ -32,7 +32,7 @@
       const tip = ev.kind === 'cys' || ev.kind === 'imaging' || ev.kind === 'returb'
         ? 'Kontrol randevunuz. Saat ve hazırlık için kliniğinizi arayın.'
         : 'BCG uygulaması. Öncesinde sıvı kısıtlaması için size verilen talimatı uygulayın.';
-      lines.push('BEGIN:VEVENT', 'UID:' + ev.id + '@urobcg-takip', 'DTSTAMP:' + dtstamp,
+      lines.push('BEGIN:VEVENT', 'UID:' + String(ev.id).replace(/[^A-Za-z0-9_-]/g, '') + '@urobcg-takip', 'DTSTAMP:' + dtstamp,
         'DTSTART;VALUE=DATE:' + day, 'DTEND;VALUE=DATE:' + next,
         'SUMMARY:' + escapeText(ev.title),
         'DESCRIPTION:' + escapeText('Hasta kodu: ' + patient.accessCode + '. ' + tip),
