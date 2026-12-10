@@ -3,6 +3,10 @@
 <head>
 <meta charset="UTF-8">
 <meta name="robots" content="noindex, nofollow">
+<!-- Güvenlik: yalnız kendi dosyalarımız çalışır; dış kaynak, satır içi script, eval yok (docs/GUVENLIK-INCELEMESI.md G-13).
+     file: kaynağı, dosyaya çift tıklayıp açınca da çalışsın diye var; https'te etkisizdir. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file:; style-src 'self' 'unsafe-inline' file:; img-src 'self' data: file:; manifest-src 'self'; connect-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="theme-color" content="#0f4c81">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -166,7 +170,7 @@
     <div class="text-sm help">
       <p><strong>Profiller (prototip):</strong> Yönetici doktor hesaplarını açar, klinik ayarlarını, yedekleri ve hasta devrini yönetir; hasta tıbbi kayıtlarını göremez. Doktorlar kendi PIN'leriyle girer ve yalnız kendi hastalarını görür. Hastalar doktorun verdiği kod ve PIN ile girer; takvimini görür, belirti bildirir, erteleme isteği ve mesaj gönderir. Bu sürümde herkes aynı tarayıcıyı kullandığı için bu ayrım bir demodur; gerçek kullanım için sunucu gerekir.</p>
       <p><strong>Veriler nerede?</strong> Yalnız bu bilgisayardaki bu tarayıcıda. Sunucuya gönderilmez. Tarayıcı verisini silmek veya başka bilgisayar kullanmak kayıtları göstermez; bu yüzden yönetici düzenli olarak yedek almalıdır.</p>
-      <p><strong>Kişisel veri:</strong> Hasta adı yerine baş harf veya takma ad kullanın. Yedek dosyası sağlık verisi içerir; şifreli bir klasörde saklayın, e-posta veya WhatsApp ile göndermeyin.</p>
+      <p><strong>Kişisel veri:</strong> Hasta adı yerine baş harf veya takma ad kullanın. Yedek dosyası sağlık verisi içerir ve yöneticinin belirlediği parolayla şifrelenir; parolayı dosyayla aynı yerde saklamayın, ikisini birlikte e-posta veya WhatsApp ile göndermeyin. Paylaşılan bilgisayarda tarayıcının PIN'i kaydetme önerisini kabul etmeyin.</p>
       <p><strong>Takvim dosyası:</strong> Hastanın bekleyen randevularını hatırlatıcılı olarak telefon takvimine ekler. Dosyada ad yazmaz, yalnız hasta kodu yazar.</p>
       <p><strong>Telefona ekleme:</strong> Uygulama bir web sunucusundan (https) açıldığında "Ana ekrana ekle" ile kurulabilir ve çevrimdışı çalışır. Dosyaya çift tıklayarak açıldığında da çalışır ama kurulamaz.</p>
     </div>
@@ -199,6 +203,20 @@
 </div>
 
 <!-- Doktor: isteği yanıtla -->
+<!-- Yedek parolası (şifreli yedek) -->
+<div id="modal-backup-pass" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="bp-title">
+  <div class="modal-box" style="max-width:440px">
+    <div class="modal-header"><h3 id="bp-title">Yedek parolası</h3><button type="button" class="modal-x" data-close="modal-backup-pass" aria-label="Kapat">&times;</button></div>
+    <form id="form-backup-pass">
+      <input type="hidden" name="mode">
+      <p id="bp-info" class="text-sm mb-3"></p>
+      <div class="form-group"><label class="form-label" for="bp-pass">Parola (en az 10 karakter)</label><input id="bp-pass" name="pass" type="password" autocomplete="off" class="form-control" required></div>
+      <div class="form-group" id="bp-pass2-wrap"><label class="form-label" for="bp-pass2">Parola (tekrar)</label><input id="bp-pass2" name="pass2" type="password" autocomplete="off" class="form-control"></div>
+      <div class="flex-between"><button type="button" class="btn btn-outline btn-sm" data-close="modal-backup-pass">Vazgeç</button><button class="btn btn-primary btn-sm">Devam</button></div>
+    </form>
+  </div>
+</div>
+
 <div id="modal-answer" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="ans-title">
   <div class="modal-box" style="max-width:420px">
     <div class="modal-header"><h3 id="ans-title">İstek</h3><button type="button" class="modal-x" data-close="modal-answer" aria-label="Kapat">&times;</button></div>

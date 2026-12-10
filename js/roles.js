@@ -10,13 +10,95 @@
 
   const validPin = (pin) => /^\d{4,6}$/.test(String(pin || ''));
 
-  /** PIN'i kimlikle tuzlayıp SHA-256 ile özetler (düz metin saklanmaz). */
+  /** ESKİ biçim: PIN'i kimlikle tuzlayıp tek tur SHA-256. Yalnız eski kayıtları doğrulamak için; yeni PIN'ler makePinHash ile. */
   async function hashPin(pin, salt) {
     const data = new TextEncoder().encode('bcg-takip|' + salt + '|' + pin);
     const buf = await cryptoObj.subtle.digest('SHA-256', data);
     return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
   }
-  async function checkPin(pin, salt, hash) { return !!hash && (await hashPin(pin, salt)) === hash; }
+  // ---------- Yeni biçim: PBKDF2-SHA256 + rastgele tuz (G-04) ----------
+  // Biçim: pbkdf2$<tur>$<32 hex tuz>$<64 hex özet>. Giriş ~0,1-0,5 sn sürer; çevrimdışı tahmini binlerce kat yavaşlatır.
+  const PBKDF2_ITER = 310000;
+  const toHex = (buf) => Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const fromHex = (h) => new Uint8Array(h.match(/../g).map((x) => parseInt(x, 16)));
+  async function pbkdf2Hex(pin, saltBytes, iter) {
+    const key = await cryptoObj.subtle.importKey('raw', new TextEncoder().encode(String(pin)), 'PBKDF2', false, ['deriveBits']);
+    return toHex(await cryptoObj.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: saltBytes, iterations: iter }, key, 256));
+  }
+  async function makePinHash(pin) {
+    const salt = new Uint8Array(16); cryptoObj.getRandomValues(salt);
+    return 'pbkdf2$' + PBKDF2_ITER + '$' + toHex(salt) + '$' + (await pbkdf2Hex(pin, salt, PBKDF2_ITER));
+  }
+  /** Saklanan özeti doğrular. Eski biçimse ok ile birlikte upgrade:true döner (giriş sonrası yeni biçime geçirilir). */
+  async function verifyPin(pin, legacySalt, stored) {
+    const s = String(stored || '');
+    const m = s.match(/^pbkdf2\$(\d{1,7})\$([0-9a-f]{32})\$([0-9a-f]{64})$/);
+    if (m) {
+      const iter = Number(m[1]);
+      if (iter < 1000 || iter > 5000000) return { ok: false, upgrade: false };
+      return { ok: (await pbkdf2Hex(pin, fromHex(m[2]), iter)) === m[3], upgrade: false };
+    }
+    if (/^[0-9a-f]{64}$/.test(s)) return { ok: (await hashPin(pin, legacySalt)) === s, upgrade: true };
+    return { ok: false, upgrade: false };
+  }
+  async function checkPin(pin, salt, hash) { return (await verifyPin(pin, salt, hash)).ok; }
+
+  /** Kolay tahmin edilen PIN: hep aynı rakam (1111), ardışık (1234, 4321), tekrar eden ikili (1212). */
+  function isWeakPin(pin) {
+    const s = String(pin || '');
+    if (/^(\d)\1+$/.test(s)) return true;
+    if (/^(\d\d)\1+$/.test(s)) return true;
+    const d = s.split('').map(Number);
+    const step = (k) => d.every((x, i) => i === 0 || x === d[i - 1] + k);
+    return step(1) || step(-1);
+  }
+
+  // ---------- Yanlış PIN denemesi sınırı (G-03) ----------
+  // 5 yanlıştan sonra her yeni yanlışta bekleme artar. Kayıt bu tarayıcıda durur; ekrandan denemeyi durdurur.
+  const LOCK_FREE = 5;
+  const LOCK_WAITS = [30, 60, 300, 900];
+  function registerFailure(rec, nowMs) {
+    const fails = ((rec && rec.fails) || 0) + 1;
+    const over = fails - LOCK_FREE;
+    const until = over >= 0 ? nowMs + LOCK_WAITS[Math.min(over, LOCK_WAITS.length - 1)] * 1000 : 0;
+    return { fails, until };
+  }
+  function lockState(rec, nowMs) {
+    if (!rec || !rec.until || rec.until <= nowMs) return { locked: false, waitSec: 0 };
+    return { locked: true, waitSec: Math.ceil((rec.until - nowMs) / 1000) };
+  }
+
+  // ---------- Hareketsizlikte otomatik çıkış (G-06) ----------
+  const IDLE_LIMIT_SEC = { admin: 15 * 60, doctor: 15 * 60, patient: 10 * 60 };
+  /** Oturumun kapanmasına kalan saniye (0 veya eksi: süre doldu). */
+  function idleRemaining(role, lastActivityMs, nowMs) {
+    if (!Number.isFinite(lastActivityMs)) return 0;
+    return (IDLE_LIMIT_SEC[role] || 10 * 60) - Math.floor((nowMs - lastActivityMs) / 1000);
+  }
+
+  // ---------- Her işlem için izinli roller (G-12) ----------
+  // guest: giriş yapılmamış; recovery: kayıtlı veri okunamadı (yalnız geri yükleme); setpin: ilk girişte PIN belirlemesi bekleniyor.
+  const ROLE_RULES = Object.freeze(Object.assign(Object.create(null), {
+    // tıklama eylemleri
+    'new-patient': ['doctor'], 'load-samples': ['doctor'], 'reset-pin': ['doctor'], 'req-approve': ['doctor'], 'req-reject': ['doctor'],
+    'select': ['doctor'], 'sched-filter': ['doctor'], 'complete': ['doctor'], 'edit-event': ['doctor'], 'delete-event': ['doctor'],
+    'add-event': ['doctor'], 'add-symptom': ['doctor'], 'seen': ['doctor'], 'open-patient-view': ['doctor'], 'delete-patient': ['doctor'],
+    'use-risk': ['doctor'], 'eau-tab': ['doctor'], 'eau-save': ['doctor'], 'tab': ['doctor'],
+    'ask-postpone': ['patient'], 'ics': ['doctor', 'patient'], 'patient-tab': ['doctor', 'patient'],
+    'print': ['doctor', 'patient', 'admin'], 'print-card': ['doctor', 'admin'],
+    'backup': ['admin'], 'restore': ['admin', 'recovery'], 'admin-tab': ['admin'], 'doc-toggle': ['admin'], 'doc-reset-pin': ['admin'],
+    'logout': ['doctor', 'patient', 'admin', 'setpin'], 'help': ['guest', 'recovery', 'setpin', 'doctor', 'patient', 'admin'],
+    // formlar
+    'form-login-doctor': ['guest'], 'form-login-admin': ['guest'], 'form-login-patient': ['guest'], 'form-new-admin': ['guest'],
+    'form-set-pin': ['setpin'], 'form-add-doctor': ['admin'], 'form-transfer': ['admin'], 'form-admin-settings': ['admin'],
+    'form-backup-pass': ['admin', 'recovery'], 'form-request': ['patient'], 'form-patient-symptom': ['patient'],
+    'message': ['doctor', 'patient'], 'form-answer': ['doctor'], 'form-new-patient': ['doctor'], 'form-edit-event': ['doctor'],
+    'form-add-event': ['doctor'], 'form-symptom': ['doctor'], 'note': ['doctor']
+  }));
+  function allowed(role, name) {
+    const r = Object.prototype.hasOwnProperty.call(ROLE_RULES, name) ? ROLE_RULES[name] : null;
+    return !!r && r.includes(role);
+  }
 
   function randomPin() {
     const a = new Uint32Array(1); cryptoObj.getRandomValues(a);
@@ -97,7 +179,7 @@
     return list;
   }
 
-  const api = { transferPatients, audit, validPin, hashPin, checkPin, randomPin, patientsForDoctor, findPatientByCode, inboxCounts, createRequest, answerRequest, addMessage, markRead };
+  const api = { ROLE_RULES, allowed, IDLE_LIMIT_SEC, idleRemaining, isWeakPin, registerFailure, lockState, transferPatients, audit, validPin, hashPin, makePinHash, verifyPin, checkPin, randomPin, patientsForDoctor, findPatientByCode, inboxCounts, createRequest, answerRequest, addMessage, markRead };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.Roles = api;
 })(typeof self !== 'undefined' ? self : this);

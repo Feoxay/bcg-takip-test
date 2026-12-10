@@ -1,13 +1,21 @@
 /* Arayüz: durum, çizim ve olay yönetimi. Kullanıcı girdisi her zaman esc() ile kaçırılır. */
 (function () {
   'use strict';
+  // Başka bir sitenin çerçevesi (iframe) içinde açılmayı reddet (clickjacking). GitHub Pages frame-ancestors başlığına izin vermez.
+  if (window.top !== window.self) {
+    document.body.textContent = 'Bu uygulama başka bir sayfanın içinde açılamaz. Lütfen doğrudan adresinden açın.';
+    return;
+  }
   const D = window.Dates, P = window.Protocols, E = window.Eau, S = window.Store, I = window.Ics, R = window.Roles;
   const SETTINGS_KEY = 'urobcg_takip_settings';
   const SESSION_KEY = 'urobcg_takip_session';
+  const LOCK_KEY = 'urobcg_takip_giris_kilidi';
+  const ACTIVITY_KEY = 'urobcg_takip_son_islem';
 
   // ---------- Yardımcılar ----------
   const $ = (id) => document.getElementById(id);
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const fmt = (iso) => esc(D.formatTR(iso)); // tarih her zaman kaçırılarak yazılır
   const uid = (p) => p + '_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
   const isControl = (k) => k === 'cys' || k === 'imaging' || k === 'returb';
 
@@ -62,6 +70,15 @@
   }
   /** İşlem kaydı: kimin ne yaptığı. Tıbbi içerik yazılmaz. */
   function log(action, detail) { R.audit(state.audit, actorName(), action, detail); }
+  /** Şu anki etkin rol: işlem izinleri buna göre verilir (G-12). Pasif doktor rol alamaz (G-26). */
+  function roleNow() {
+    const s = state.session;
+    if (!s) return state.readOnly ? 'recovery' : 'guest';
+    if (s.role === 'admin') return state.admins.some((a) => a.id === s.id) ? 'admin' : 'none';
+    if (s.role === 'doctor') { const d = state.doctors.find((x) => x.id === s.id); return !d || !d.active ? 'none' : d.mustChangePin ? 'setpin' : 'doctor'; }
+    if (s.role === 'patient') { const p = state.patients.find((x) => x.id === s.id); return !p ? 'none' : p.mustChangePin ? 'setpin' : 'patient'; }
+    return 'none';
+  }
   const me = () => isDoctor() ? state.doctors.find((d) => d.id === state.session.id) || null : null;
   const mine = () => isDoctor() ? R.patientsForDoctor(state.patients, state.session.id) : [];
   const currentPatient = () => isPatient() ? state.patients.find((p) => p.id === state.session.id) || null : null;
@@ -69,10 +86,55 @@
   const selected = () => isPatient() ? currentPatient() : (mine().find((p) => p.id === state.selectedId) || null);
   function setSession(sess) {
     state.session = sess;
-    if (sess) sessionStorage.setItem(SESSION_KEY, JSON.stringify(sess)); else sessionStorage.removeItem(SESSION_KEY);
-    state.tab = 'doctor'; state.patientTab = 'home'; state.search = '';
+    if (sess) { sessionStorage.setItem(SESSION_KEY, JSON.stringify(sess)); touch(); }
+    else { sessionStorage.removeItem(SESSION_KEY); sessionStorage.removeItem(ACTIVITY_KEY); state.pendingBackup = null; clearScreen(); }
+    state.tab = 'doctor'; state.patientTab = 'home'; state.search = ''; state.idleWarned = false;
     const list = mine(); state.selectedId = list[0] ? list[0].id : null;
   }
+  /** Çıkışta ekranda bilgi kalmasın: tüm pencereleri kapat, formları ve doldurulan içerikleri temizle (G-06). */
+  function clearScreen() {
+    document.querySelectorAll('.modal-backdrop').forEach((m) => m.classList.remove('open'));
+    document.querySelectorAll('.modal-backdrop form').forEach((f) => { f.reset(); f.dataset.ack = ''; });
+    ['info-body', 'np-warnings', 'rh-out'].forEach((id) => { if ($(id)) $(id).innerHTML = ''; });
+    ['rq-title', 'ee-title', 'ee-result-hint', 'cf-msg'].forEach((id) => { if ($(id)) $(id).textContent = ''; });
+    ['ee-id', 'ee-note', 'ee-date'].forEach((id) => { if ($(id)) $(id).value = ''; });
+    document.body.classList.remove('printing-card');
+  }
+  // ---------- Hareketsizlikte otomatik çıkış (G-06) ----------
+  function touch() { state.lastActivity = Date.now(); try { sessionStorage.setItem(ACTIVITY_KEY, String(state.lastActivity)); } catch (e) { /* yok say */ } }
+  function checkIdle() {
+    if (!state.session) return;
+    const left = R.idleRemaining(state.session.role, state.lastActivity, Date.now());
+    if (left <= 0) {
+      log('Otomatik çıkış (hareketsizlik)', ''); persist(); setSession(null); render();
+      toast('Uzun süre işlem yapılmadığı için güvenlik amacıyla çıkış yapıldı.', 'info');
+    } else if (left <= 60 && !state.idleWarned) {
+      state.idleWarned = true; toast('İşlem yapmazsanız 1 dakika içinde otomatik çıkış yapılacak.', 'warn');
+    }
+  }
+
+  // ---------- Yanlış PIN denemesi sınırı (G-03) ----------
+  function lockRead() { try { const o = JSON.parse(localStorage.getItem(LOCK_KEY) || '{}'); return o && typeof o === 'object' && !Array.isArray(o) ? o : {}; } catch (e) { return {}; } }
+  function lockWrite(o) { try { localStorage.setItem(LOCK_KEY, JSON.stringify(o)); } catch (e) { /* yer yoksa yok say */ } }
+  const waitText = (sec) => sec >= 60 ? Math.ceil(sec / 60) + ' dakika' : sec + ' saniye';
+  /** PIN'i deneme sınırıyla doğrular. Yanlış denemeler işlem kaydına yazılır (tıbbi bilgi yok). */
+  async function tryPin(key, label, pin, user) {
+    const all = lockRead();
+    const before = R.lockState(all[key], Date.now());
+    if (before.locked) { toast('Çok fazla yanlış deneme. ' + waitText(before.waitSec) + ' sonra tekrar deneyin.', 'err'); return false; }
+    const v = user ? await R.verifyPin(pin, user.id, user.pinHash) : { ok: false };
+    if (v.ok) {
+      delete all[key]; lockWrite(all);
+      if (v.upgrade) user.pinHash = await R.makePinHash(pin); // eski SHA-256 özetini PBKDF2'ye yükselt (G-04)
+      return true;
+    }
+    all[key] = R.registerFailure(all[key], Date.now()); lockWrite(all);
+    log('Başarısız giriş', label); persist();
+    const after = R.lockState(all[key], Date.now());
+    toast(after.locked ? 'PIN hatalı. Çok fazla yanlış deneme; ' + waitText(after.waitSec) + ' bekleyin.' : (key.startsWith('patient:') ? 'Kod veya PIN hatalı.' : 'PIN hatalı.'), 'err');
+    return false;
+  }
+  const weakPinMsg = 'Bu PIN kolay tahmin edilir (1234, 1111, 1212 gibi). Başka bir PIN seçin.';
 
   function persist() {
     try { S.save(localStorage, state); state.dirtySinceBackup = true; }
@@ -80,19 +142,22 @@
   }
   function boot() {
     try { state.settings = Object.assign(state.settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch (e) { /* yok say */ }
-    try {
-      const data = S.load(localStorage);
-      if (data) {
-        state.patients = data.patients; state.doctors = data.doctors || []; state.admins = data.admins || []; state.audit = data.audit || []; state.lastBackupAt = data.lastBackupAt;
-        if (data.migrated) { S.save(localStorage, state); toast('Önceki sürümün verileri yeni biçime aktarıldı.', 'info'); }
-      }
-    } catch (e) {
-      toast('Kayıtlı veri okunamadı: ' + e.message + '. Yedekten geri yükleyin.', 'err');
+    const res = S.safeLoad(localStorage, new Date().toISOString());
+    if (res.error) {
+      // Bozuk veri: hiçbir şey kaydetme, kurulum ekranını gösterme (G-02)
+      state.readOnly = true; state.loadError = res.error; state.quarantineKey = res.quarantineKey;
+      toast('Kayıtlı veri okunamadı: ' + res.error + '. Yedekten geri yükleyin.', 'err');
+    } else if (res.data) {
+      const data = res.data;
+      state.patients = data.patients; state.doctors = data.doctors || []; state.admins = data.admins || []; state.audit = data.audit || []; state.lastBackupAt = data.lastBackupAt;
+      if (data.migrated) { S.save(localStorage, state); toast('Önceki sürümün verileri yeni biçime aktarıldı.', 'info'); }
     }
     try {
       const sess = JSON.parse(sessionStorage.getItem(SESSION_KEY) || 'null');
+      const last = Number(sessionStorage.getItem(ACTIVITY_KEY));
+      if (sess && R.idleRemaining(sess.role, last, Date.now()) <= 0) throw new Error('Oturum süresi doldu');
       if (sess && ((sess.role === 'admin' && state.admins.some((a) => a.id === sess.id)) || (sess.role === 'doctor' && state.doctors.some((d) => d.id === sess.id && d.active)) || (sess.role === 'patient' && state.patients.some((p) => p.id === sess.id)))) setSession(sess);
-    } catch (e) { /* yok say */ }
+    } catch (e) { sessionStorage.removeItem(SESSION_KEY); }
     render();
   }
 
@@ -123,7 +188,7 @@
       // Kod çakışırsa (başka doktor da örnek yüklediyse) kodu değiştir
       let code = p.accessCode, n = 1;
       while (state.patients.some((x) => x.accessCode === code)) code = p.accessCode.split('-')[0] + '-' + String(++n).padStart(4, '0');
-      p.accessCode = code; p.doctorId = doctorId; p.pinHash = await R.hashPin('1234', p.id); p.requests = [];
+      p.accessCode = code; p.doctorId = doctorId; p.pinHash = await R.makePinHash('1234'); p.requests = [];
       p.messages = p.messages || [];
       list.push(p);
     }
@@ -139,14 +204,15 @@
     if (sched.some((e) => e.result === 'pos_cytology')) return ['danger', 'Güçlü', 'Görünür tümör olmadan pozitif sitoloji', 'Üst üriner sistemi değerlendirin, random mesane biyopsisi, erkeklerde prostatik üretra biyopsisi, mümkünse PDD.'];
     if (sched.some((e) => e.result === 'positive' || e.result === 'suspect')) return ['danger', 'Güçlü', 'Pozitif / şüpheli sistoskopi bulgusu', 'İdame BCG ertelenmeli. TURB + anormal mukoza biyopsisi, ardından Şekil 7.2 BCG sonrası nüks algoritması.'];
     if (p.riskGroup === 'very_high') return ['warn', 'Güçlü', 'Çok yüksek risk: radikal sistektomiyi değerlendirin', 'Riskleri açıklayın. Mesane koruyucu yolda 1–3 yıl BCG + sıkı sistoskopi/sitoloji + yıllık BT ürografi.'];
-    if (st.overdue.length) return ['warn', 'Gecikme', st.overdue.length + ' işlem gecikti', 'En eski: ' + D.formatTR(st.overdue[0].date) + ' — ' + st.overdue[0].title + '. Tarihi güncelleyin veya sonucunu girin.'];
+    if (st.overdue.length) return ['warn', 'Gecikme', st.overdue.length + ' işlem gecikti', 'En eski: ' + fmt(st.overdue[0].date) + ' — ' + st.overdue[0].title + '. Tarihi güncelleyin veya sonucunu girin.'];
     if (st.next && st.next.kind === 'cys' && p.schedule.some((e) => e.kind === 'bcg_mnt' && e.month === st.next.month))
-      return ['info', 'Akış', 'Sıradaki: idame öncesi kontrol', D.formatTR(st.next.date) + ' — ' + st.next.title + '. Sonuç "temiz" girildiğinde ' + st.next.month + '. ay idame dozları onaylanır.'];
+      return ['info', 'Akış', 'Sıradaki: idame öncesi kontrol', fmt(st.next.date) + ' — ' + st.next.title + '. Sonuç "temiz" girildiğinde ' + st.next.month + '. ay idame dozları onaylanır.'];
     return ['ok', 'Plan', P.RISK_GROUPS[p.riskGroup] + ' planı', 'Bekleyen işlem: ' + st.pending.length + '.'];
   }
 
   // ---------- Çizim ----------
   function render() {
+    if (state.session && roleNow() === 'none') { setSession(null); toast('Oturumunuz artık geçerli değil. Yeniden giriş yapın.', 'warn'); }
     const doc = isDoctor();
     document.body.dataset.role = state.session ? state.session.role : 'guest';
     ['doctor', 'eau', 'patient'].forEach((t) => {
@@ -168,6 +234,13 @@
 
   function renderLogin() {
     const proto = '<div class="banner banner-warn"><div class="text-xs"><strong>Prototip:</strong> Bu sürümde tüm veriler bu tarayıcıda saklanır. PIN yalnız ekranları ayırır, gerçek bir güvenlik önlemi değildir. Gerçek hasta verisi girmeyin.</div></div>';
+    if (state.readOnly) {
+      return '<div class="login-wrap" style="max-width:520px"><div class="card"><h2 class="card-title" style="color:var(--danger)">Kayıtlı veri okunamadı</h2>' +
+        '<p class="text-sm mb-2">Bu tarayıcıdaki veriler okunamadı (' + esc(state.loadError) + '). Veriyi korumak için uygulama hiçbir değişikliği kaydetmiyor.</p>' +
+        '<p class="text-sm mb-2">Okunamayan verinin bir kopyası ayrıca saklandı (<code>' + esc(state.quarantineKey) + '</code>). Silmeyin; teknik destek için gerekebilir.</p>' +
+        '<p class="text-sm mb-3">Yönetici en son yedek dosyasını yükleyerek devam edebilir.</p>' +
+        '<button class="btn btn-primary w-full" data-action="restore">Yedekten geri yükle</button></div></div>';
+    }
     if (!state.admins.length) {
       return '<div class="login-wrap" style="max-width:460px">' + proto + '<div class="card"><h2 class="card-title">İlk kurulum: yönetici hesabı</h2>' +
         '<p class="text-sm text-muted mb-3">Yönetici doktor hesaplarını açar, klinik ayarlarını ve yedekleri yönetir. Hasta tıbbi kayıtlarını göremez.</p>' +
@@ -225,7 +298,7 @@
         '<p class="text-xs text-muted mt-2">Örnek: "# Uygulama öncesi" satırı başlık, "- 2 saat sıvı almayın" satırı madde olur.</p></div>' +
         '<button class="btn btn-primary">Kaydet</button></form></div>';
     } else if (state.adminTab === 'backup') {
-      body = '<div class="card" style="max-width:560px"><h3 class="card-title">Yedek</h3><p class="text-sm text-muted mb-3">Yedek dosyası tüm doktor, hasta ve işlem kaydı verisini içerir. Şifreli bir klasörde saklayın; e-posta veya mesajla göndermeyin.</p>' +
+      body = '<div class="card" style="max-width:560px"><h3 class="card-title">Yedek</h3><p class="text-sm text-muted mb-3">Yedek dosyası tüm doktor, hasta ve işlem kaydı verisini içerir ve belirlediğiniz parolayla şifrelenir. Parolayı unutursanız yedek açılamaz; parolayı dosyadan ayrı saklayın.</p>' +
         '<p class="text-sm mb-3">' + esc($('backup-status').textContent) + '</p><div class="flex-center"><button class="btn btn-primary" data-action="backup">Yedek indir</button><button class="btn btn-outline" data-action="restore">Yedekten geri yükle</button></div></div>';
     } else {
       body = '<div class="card"><h3 class="card-title">İşlem kaydı (son ' + Math.min(state.audit.length, 300) + ')</h3><div class="table-wrap"><table class="audit"><thead><tr><th>Zaman</th><th>Kim</th><th>İşlem</th><th>Ayrıntı</th></tr></thead><tbody>' +
@@ -295,7 +368,7 @@
           '<div class="flex-center" style="gap:5px"><strong>' + esc(p.name) + '</strong><span class="badge badge-mono">' + esc(p.accessCode) + '</span>' + (p.isSample ? '<span class="badge badge-weak">ÖRNEK</span>' : '') + '</div>' +
           '<div class="text-xs text-muted">' + (p.age ? esc(p.age) + ' yaş • ' : '') + esc(p.stageGrade) + '</div></div></div>' +
           '<span class="badge ' + RISK_CLS[p.riskGroup] + '">' + P.RISK_GROUPS[p.riskGroup] + '</span></div>' +
-          '<div class="text-xs text-muted mt-2" style="text-align:left">Sıradaki: <strong>' + (st.next ? D.formatTR(st.next.date) + ' — ' + esc(st.next.title) : 'bekleyen işlem yok') + '</strong></div>' +
+          '<div class="text-xs text-muted mt-2" style="text-align:left">Sıradaki: <strong>' + (st.next ? fmt(st.next.date) + ' — ' + esc(st.next.title) : 'bekleyen işlem yok') + '</strong></div>' +
           (st.overdue.length ? '<div class="badge badge-high mt-2">' + st.overdue.length + ' geciken işlem</div> ' : '') +
           (st.unreadUrgent ? '<div class="badge badge-vhigh mt-2">' + st.unreadUrgent + ' acil kayıt</div> ' : '') +
           ((c) => (c.unreadMessages ? '<div class="badge badge-int mt-2">' + c.unreadMessages + ' yeni mesaj</div> ' : '') + (c.pendingRequests ? '<div class="badge badge-high mt-2">' + c.pendingRequests + ' erteleme isteği</div>' : ''))(R.inboxCounts(p)) +
@@ -319,7 +392,7 @@
       const stCls = over ? 'badge-vhigh' : e.status === 'completed' ? 'badge-low' : e.status === 'delayed' ? 'badge-high' : e.status === 'cancelled' ? 'badge-weak' : 'badge-int';
       return hdr + '<div class="sched-item ' + (isControl(e.kind) ? 'is-cys' : 'is-bcg') + (over ? ' overdue' : e.status === 'completed' ? ' done' : e.status === 'cancelled' ? ' cancelled' : '') + '">' +
         '<div style="flex:1;min-width:220px"><strong class="sched-title">' + esc(e.title) + '</strong>' +
-        '<div class="text-xs text-muted mt-2">' + D.formatTR(e.date) + (res ? ' • <span class="badge ' + res[1] + '">' + res[0] + '</span>' : '') + '</div>' +
+        '<div class="text-xs text-muted mt-2">' + fmt(e.date) + (res ? ' • <span class="badge ' + res[1] + '">' + res[0] + '</span>' : '') + '</div>' +
         (e.note ? '<div class="text-xs text-muted mt-2"><em>' + esc(e.note) + '</em></div>' : '') +
         (pre ? '<div class="prereq-bar prereq-' + pre.level + '">' + esc(pre.text) + '</div>' : '') + '</div>' +
         '<div class="flex-center"><span class="badge ' + stCls + '">' + (over ? 'Gecikti' : STATUS[e.status]) + '</span>' +
@@ -327,10 +400,10 @@
         '<button class="btn btn-outline btn-xs no-print" data-action="edit-event" data-id="' + esc(e.id) + '">Düzenle</button></div></div>';
     }).join('');
 
-    return '<div class="print-only print-head"><h2>BCG tedavi ve takip şeması</h2><p>' + esc(state.settings.clinicName) + ' • Çıktı: ' + D.formatTR(today()) + '</p></div>' +
+    return '<div class="print-only print-head"><h2>BCG tedavi ve takip şeması</h2><p>' + esc(state.settings.clinicName) + ' • Çıktı: ' + fmt(today()) + '</p></div>' +
       '<div class="card mb-3"><div class="flex-between"><div class="flex-center"><div class="avatar avatar-lg">' + esc(p.name.slice(0, 3).toLocaleUpperCase('tr')) + '</div><div>' +
         '<div class="flex-center"><h2 class="patient-name">' + esc(p.name) + '</h2><span class="badge badge-mono">Kod: ' + esc(p.accessCode) + '</span><span class="badge ' + RISK_CLS[p.riskGroup] + '">' + P.RISK_GROUPS[p.riskGroup] + '</span>' + (p.isSample ? '<span class="badge badge-weak">ÖRNEK</span>' : '') + '</div>' +
-        '<div class="text-xs text-muted mt-2">' + (p.age ? esc(p.age) + ' yaş • ' : '') + 'Patoloji: <strong>' + esc(p.stageGrade) + '</strong> • TURB: <strong>' + D.formatTR(p.turbDate) + '</strong> • Başlangıç: <strong>' + D.formatTR(p.startDate) + '</strong>' + (p.prevChemo ? ' • Önceki intravezikal kemoterapi' : '') + '</div></div></div>' +
+        '<div class="text-xs text-muted mt-2">' + (p.age ? esc(p.age) + ' yaş • ' : '') + 'Patoloji: <strong>' + esc(p.stageGrade) + '</strong> • TURB: <strong>' + fmt(p.turbDate) + '</strong> • Başlangıç: <strong>' + fmt(p.startDate) + '</strong>' + (p.prevChemo ? ' • Önceki intravezikal kemoterapi' : '') + '</div></div></div>' +
         '<div class="flex-center no-print"><button class="btn btn-accent btn-sm" data-action="ics" data-id="' + esc(p.id) + '">Takvim dosyası (.ics)</button>' +
         '<button class="btn btn-outline btn-sm" data-action="open-patient-view" data-id="' + esc(p.id) + '">Hasta ekranını önizle</button>' +
         '<button class="btn btn-outline btn-sm" data-action="reset-pin" data-id="' + esc(p.id) + '">Yeni PIN ver</button>' +
@@ -341,24 +414,24 @@
       '<div class="banner banner-' + lvl + '"><div style="flex:1"><div class="flex-between mb-2"><strong>' + esc(title) + '</strong><span class="badge badge-strong">' + esc(badge) + '</span></div><div class="text-xs">' + esc(text) + '</div></div></div>' +
       renderInbox(p) +
       '<div class="card mb-3"><div class="flex-between mb-2"><h3 class="card-title" style="margin:0;color:var(--danger)">Yan etki kayıtları (' + p.symptoms.length + ')</h3><button class="btn btn-outline btn-xs no-print" data-action="add-symptom">+ Yan etki kaydet</button></div>' +
-        (p.symptoms.map((s) => '<div class="banner banner-' + (s.isUrgent ? 'danger' : 'info') + '" style="margin-bottom:8px"><div style="flex:1"><div class="flex-between"><strong class="text-xs">' + (s.isUrgent ? 'KIRMIZI BAYRAK' : 'Hafif') + ' — ' + D.formatTR(s.date) + ' • ' + esc(s.source) + '</strong>' +
+        (p.symptoms.map((s) => '<div class="banner banner-' + (s.isUrgent ? 'danger' : 'info') + '" style="margin-bottom:8px"><div style="flex:1"><div class="flex-between"><strong class="text-xs">' + (s.isUrgent ? 'KIRMIZI BAYRAK' : 'Hafif') + ' — ' + fmt(s.date) + ' • ' + esc(s.source) + '</strong>' +
           (s.seenByDoctor ? '<span class="badge badge-low">Görüldü</span>' : '<button class="btn btn-primary btn-xs no-print" data-action="seen" data-id="' + esc(s.id) + '">Görüldü işaretle</button>') + '</div>' +
           '<div class="text-xs font-bold mt-2">' + esc(s.items.join(', ')) + '</div>' + (s.note ? '<div class="text-xs mt-2">' + esc(s.note) + '</div>' : '') + '</div></div>').join('') || '<p class="text-xs text-muted">Kayıt yok.</p>') + '</div>' +
       '<div class="card mb-3"><div class="flex-between mb-2"><h3 class="card-title" style="margin:0">Tedavi ve takip şeması</h3><button class="btn btn-primary btn-sm no-print" data-action="add-event">+ Ek işlem</button></div>' +
         '<div class="pills no-print">' + [['all', 'Tümü (' + p.schedule.length + ')'], ['cys', 'Kontroller'], ['bcg', 'BCG dozları'], ['pending', 'Bekleyenler']].map(([k, l]) => '<button class="pill' + (state.schedFilter === k ? ' active' : '') + '" data-action="sched-filter" data-id="' + k + '">' + l + '</button>').join('') + '</div>' +
         (timeline || '<p class="text-xs text-muted">Bu filtrede işlem yok.</p>') + '</div>' +
       '<div class="card"><h3 class="card-title">Klinik notlar</h3><form class="flex-center mb-3 no-print" data-form="note"><label class="sr-only" for="note-in">Not</label><input id="note-in" name="text" class="form-control" style="flex:1" placeholder="Yeni klinik not" required><button class="btn btn-primary btn-sm">Not ekle</button></form>' +
-        p.notes.map((n) => '<div class="note-item"><div class="text-xs font-bold text-muted">' + D.formatTR(n.date) + '</div><div class="text-sm mt-2">' + esc(n.text) + '</div></div>').join('') + '</div>';
+        p.notes.map((n) => '<div class="note-item"><div class="text-xs font-bold text-muted">' + fmt(n.date) + '</div><div class="text-sm mt-2">' + esc(n.text) + '</div></div>').join('') + '</div>';
   }
 
   /** Doktor tarafı: hastanın erteleme istekleri ve mesajları. */
   function renderInbox(p) {
     const pending = (p.requests || []).filter((r) => r.status === 'pending');
     const past = (p.requests || []).filter((r) => r.status !== 'pending').slice(0, 3);
-    const evTitle = (id) => { const e = p.schedule.find((x) => x.id === id); return e ? e.title + ' (' + D.formatTR(e.date) + ')' : 'Silinmiş işlem'; };
+    const evTitle = (id) => { const e = p.schedule.find((x) => x.id === id); return e ? e.title + ' (' + fmt(e.date) + ')' : 'Silinmiş işlem'; };
     const c = R.inboxCounts(p);
     return '<div class="card mb-3 no-print"><h3 class="card-title">Hastadan gelenler' + (c.unreadMessages + c.pendingRequests ? ' <span class="badge badge-vhigh">' + (c.unreadMessages + c.pendingRequests) + ' yeni</span>' : '') + '</h3>' +
-      (pending.map((r) => '<div class="banner banner-warn"><div style="flex:1"><strong>Erteleme isteği</strong><div class="text-xs mt-2">' + esc(evTitle(r.eventId)) + ' → <strong>' + D.formatTR(r.proposedDate) + '</strong>' + (r.reason ? '<br>Gerekçe: ' + esc(r.reason) : '') + '</div>' +
+      (pending.map((r) => '<div class="banner banner-warn"><div style="flex:1"><strong>Erteleme isteği</strong><div class="text-xs mt-2">' + esc(evTitle(r.eventId)) + ' → <strong>' + fmt(r.proposedDate) + '</strong>' + (r.reason ? '<br>Gerekçe: ' + esc(r.reason) : '') + '</div>' +
         '<div class="flex-center mt-2"><button class="btn btn-ok btn-xs" data-action="req-approve" data-id="' + esc(r.id) + '">Onayla</button><button class="btn btn-outline btn-xs" data-action="req-reject" data-id="' + esc(r.id) + '">Reddet</button></div></div></div>').join('')) +
       (past.length ? '<div class="text-xs text-muted mb-2">' + past.map((r) => (r.status === 'approved' ? 'Onaylandı: ' : 'Reddedildi: ') + esc(evTitle(r.eventId)) + (r.answer ? ' — ' + esc(r.answer) : '')).join('<br>') + '</div>' : '') +
       renderThread(p, 'doctor') + '</div>';
@@ -425,7 +498,7 @@
       const urgentNow = (p.symptoms || []).some((s) => s.isUrgent && !s.seenByDoctor);
       body = (urgentNow ? '<div class="banner banner-danger"><div class="text-sm"><strong>Acil belirti bildirdiniz.</strong> Doktorunuzun görmesini beklemeyin; yakınmanız sürüyorsa hemen arayın veya acil servise gidin.' + call + '</div></div>' : '') +
         '<div class="next-box' + (diff !== null && diff < 0 ? ' late' : '') + '"><div class="text-xs">SIRADAKİ İŞLEMİNİZ</div><div class="next-count">' + count + '</div>' +
-        (next ? '<div class="next-detail"><strong>' + esc(next.title) + '</strong><div class="text-xs">' + D.formatTR(next.date) + '</div></div>' : '') + '</div>' +
+        (next ? '<div class="next-detail"><strong>' + esc(next.title) + '</strong><div class="text-xs">' + fmt(next.date) + '</div></div>' : '') + '</div>' +
         '<button class="btn btn-accent w-full mb-3" data-action="ics" data-id="' + esc(p.id) + '">Telefon takvimine ekle (.ics)</button>' +
         (c.unreadForPatient && !preview ? '<button class="btn btn-outline w-full mb-3" data-action="patient-tab" data-id="messages">Doktorunuzdan ' + c.unreadForPatient + ' yeni mesaj</button>' : '') +
         '<div class="card"><div class="text-xs font-bold text-muted mb-2">TEDAVİ İLERLEMENİZ</div><div class="progress-wrap mb-2"><div class="progress-fill" style="width:' + (st.totalCount ? Math.round(st.doneCount / st.totalCount * 100) : 0) + '%"></div></div><div class="text-xs text-muted">' + st.doneCount + ' / ' + st.totalCount + ' işlem tamamlandı</div></div>';
@@ -434,8 +507,8 @@
       body = (p.requests || []).filter((r) => r.status !== 'pending').slice(0, 3).map((r) => '<div class="banner banner-' + (r.status === 'approved' ? 'ok' : 'warn') + ' text-xs"><div>Erteleme isteğiniz ' + (r.status === 'approved' ? 'onaylandı' : 'kabul edilmedi') + (r.answer ? ': ' + esc(r.answer) : '.') + '</div></div>').join('') +
         p.schedule.filter((e) => e.status !== 'cancelled').map((e) => {
           const done = e.status === 'completed', isNext = next && next.id === e.id, rq = reqFor(e.id);
-          return '<div class="pt-item' + (done ? ' done' : isNext ? ' next' : '') + '"><div class="flex-between"><strong>' + (done ? '✓ ' : isNext ? '▶ ' : '') + esc(e.title) + '</strong><span class="text-xs">' + D.formatTR(e.date) + '</span></div>' +
-            (rq ? '<div class="text-xs mt-2"><span class="badge badge-high">Erteleme isteği bekliyor: ' + D.formatTR(rq.proposedDate) + '</span></div>'
+          return '<div class="pt-item' + (done ? ' done' : isNext ? ' next' : '') + '"><div class="flex-between"><strong>' + (done ? '✓ ' : isNext ? '▶ ' : '') + esc(e.title) + '</strong><span class="text-xs">' + fmt(e.date) + '</span></div>' +
+            (rq ? '<div class="text-xs mt-2"><span class="badge badge-high">Erteleme isteği bekliyor: ' + fmt(rq.proposedDate) + '</span></div>'
               : P.isPending(e) ? '<div class="mt-2"><button class="btn btn-outline btn-xs" data-action="ask-postpone" data-id="' + esc(e.id) + '"' + off + '>Ertelenmesini iste</button></div>' : '') + '</div>';
         }).join('');
     } else if (state.patientTab === 'guide' && state.settings.guideText) {
@@ -517,7 +590,7 @@
       notes: [{ id: uid('n'), date: today(), text: (f.querySelector('#risk-helper').open ? 'Sistem önerisi: ' + P.RISK_GROUPS[P.suggestRisk(readRiskHelper()).group] + '; doktor seçimi: ' + P.RISK_GROUPS[input.riskGroup] + '. ' : '') + P.RISK_GROUPS[input.riskGroup] + ' şeması oluşturuldu (takip profili: ' + P.FOLLOWUP[gen.profile].label + ').' + (gen.warnings.length ? ' Uyarılar: ' + gen.warnings.join(' ') : '') }],
       symptoms: []
     };
-    R.hashPin(pin, p.id).then((h) => {
+    R.makePinHash(pin).then((h) => {
       p.pinHash = h; p.mustChangePin = true;
       log('Hasta eklendi', p.accessCode);
       state.patients.unshift(p); state.selectedId = p.id; state.tab = 'doctor';
@@ -565,33 +638,72 @@
     if (P.ABNORMAL.includes(e.result)) toast('Anormal sonuç: bağlı idame dozlarını erteleyin ve nüks algoritmasını değerlendirin.', 'err');
   }
 
+  /** Yedek parolası penceresi. mode: 'export' (yeni parola, iki kez) veya 'import' (yedeği açma). */
+  function askBackupPassword(mode) {
+    const f = $('form-backup-pass'); f.reset(); f.mode.value = mode;
+    $('bp-pass2-wrap').hidden = mode !== 'export';
+    $('bp-info').textContent = mode === 'export'
+      ? 'Yedek bu parolayla şifrelenir. Parolayı unutursanız yedek hiçbir şekilde açılamaz. Parolayı yedek dosyasıyla aynı yerde saklamayın, e-postayla veya mesajla göndermeyin.'
+      : 'Bu yedek şifreli. Yedeği alırken belirlenen parolayı girin.';
+    openModal('modal-backup-pass');
+  }
   function backupNow() {
     if (!isAdmin()) return;
-    log('Yedek indirildi', '');
-    download('UroBCG_Yedek_' + today() + '.json', S.makeBackup(state.patients, state.doctors, state.admins, state.audit), 'application/json');
+    askBackupPassword('export');
+  }
+  /** Şifreli yedeği üretip indirir (G-08). */
+  async function exportEncrypted(password) {
+    if (!isAdmin()) return;
+    let text;
+    try { text = await S.encryptBackup(S.makeBackup(state.patients, state.doctors, state.admins, state.audit), password); }
+    catch (e) { return toast(e.message, 'err'); }
+    closeModal('modal-backup-pass'); $('form-backup-pass').reset();
+    log('Yedek indirildi', 'şifreli');
+    download('UroBCG_Yedek_' + today() + '.json', text, 'application/json');
     state.lastBackupAt = new Date().toISOString(); state.dirtySinceBackup = false;
-    S.save(localStorage, state); renderBackupBadge(); toast('Yedek indirildi. Dosyayı güvenli bir yerde saklayın (hasta verisi içerir).');
+    S.save(localStorage, state); renderBackupBadge(); toast('Şifreli yedek indirildi. Parolayı dosyadan ayrı, güvenli bir yerde saklayın.');
   }
   function importBackup(file) {
+    if (file.size > S.LIMITS.bytes) return toast('Yedek dosyası çok büyük (en fazla 20 MB).', 'err');
     const r = new FileReader();
     r.onload = () => {
-      let data;
-      try { data = S.parseBackupFull(r.result); } catch (e) { toast('Yedek okunamadı: ' + e.message, 'err'); return; }
-      const legacy = !data.doctors.length;
-      const target = state.doctors.find((d) => d.active);
-      if (legacy && !target) return toast('Bu eski bir yedek. Önce bir doktor ekleyin; hastalar ona atanacak.', 'warn');
-      confirmBox('Yedeği geri yükle', data.patients.length + ' hasta' + (legacy ? '' : ' ve ' + data.doctors.length + ' doktor') + ' yüklenecek ve bu tarayıcıdaki verinin yerini alacak.' +
-        (legacy ? ' Bu eski bir yedek; hastalar ' + target.name + ' adlı doktora atanacak.' : '') + ' Devam edilsin mi?', 'Geri yükle', () => {
-        if (legacy) { data.patients.forEach((p) => { p.doctorId = target.id; }); data.doctors = state.doctors; }
-        state.patients = data.patients; state.doctors = data.doctors;
-        if (data.admins.length) state.admins = data.admins;
-        state.audit = data.audit.length ? data.audit : state.audit;
-        if (!state.admins.some((a) => a.id === state.session.id)) setSession(null);
-        log('Yedek geri yüklendi', data.patients.length + ' hasta'); persist(); render(); toast('Yedek geri yüklendi.' + (state.session ? '' : ' Yeniden giriş yapın.'), 'info');
-      });
+      const text = String(r.result);
+      if (S.isEncryptedBackup(text)) { state.pendingBackup = text; askBackupPassword('import'); }
+      else restoreFromText(text, true);
     };
     r.readAsText(file);
   }
+  /** Yedeği doğrular, ne değişeceğini açıkça sorar, sonra uygular (G-07, G-09). */
+  function restoreFromText(text, unencrypted) {
+    let data;
+    try { data = S.parseBackupFull(text); } catch (e) { toast('Yedek okunamadı: ' + e.message, 'err'); return; }
+    const legacy = !data.doctors.length;
+    const target = state.doctors.find((d) => d.active);
+    if (legacy && !target) return toast('Bu eski bir yedek. Önce bir doktor ekleyin; hastalar ona atanacak.', 'warn');
+    const plan = S.planAdmins(state.admins, data.admins);
+    const adminNote = plan.takenFromBackup
+      ? ' Yönetici hesapları yedekten alınacak: ' + plan.admins.map((a) => a.name).join(', ') + '. Bu adları tanımıyorsanız yüklemeyin.'
+      : (data.admins.length ? ' Bu tarayıcıdaki yönetici hesapları korunacak; yedekteki yönetici hesapları alınmayacak.' : '');
+    confirmBox('Yedeği geri yükle', (data.exportedAt ? 'Yedek tarihi: ' + data.exportedAt.slice(0, 10) + '. ' : '') +
+      data.patients.length + ' hasta' + (legacy ? '' : ' ve ' + data.doctors.length + ' doktor') + ' yüklenecek ve bu tarayıcıdaki hasta ve doktor verisinin yerini alacak.' +
+      (legacy ? ' Bu eski bir yedek; hastalar ' + target.name + ' adlı doktora atanacak.' : '') + adminNote +
+      ' İşlem kaydı silinmez, yedektekiyle birleştirilir.' + (unencrypted ? ' Bu yedek şifresiz; yükledikten sonra dosyayı silip yeni, şifreli bir yedek alın.' : '') + ' Devam edilsin mi?', 'Geri yükle', () => {
+      if (legacy) { data.patients.forEach((p) => { p.doctorId = target.id; }); data.doctors = state.doctors; }
+      const before = { patients: state.patients, doctors: state.doctors, admins: state.admins, audit: state.audit, readOnly: state.readOnly };
+      state.readOnly = false;
+      state.patients = data.patients; state.doctors = data.doctors; state.admins = plan.admins;
+      state.audit = S.mergeAudit(state.audit, data.audit);
+      log('Yedek geri yüklendi', data.patients.length + ' hasta' + (data.exportedAt ? ', yedek tarihi ' + data.exportedAt.slice(0, 10) : '') + (plan.takenFromBackup ? ', yöneticiler yedekten' : ''));
+      try { S.save(localStorage, state); state.dirtySinceBackup = true; state.loadError = ''; }
+      catch (e) {
+        Object.assign(state, before); // kaydedilemediyse bellekteki veriyi de eski haline getir
+        return toast('Yedek kaydedilemedi (' + e.message + '). Mevcut veri değişmedi.', 'err');
+      }
+      if (!state.session || !state.admins.some((a) => a.id === state.session.id)) setSession(null);
+      render(); toast('Yedek geri yüklendi.' + (state.session ? '' : ' Yeniden giriş yapın.'), 'info');
+    });
+  }
+
 
   function markDoctorRead() {
     const p = selected(); if (!p || !isDoctor()) return;
@@ -617,14 +729,14 @@
     'reset-pin': (id) => {
       const p = mine().find((x) => x.id === id); if (!p) return;
       confirmBox('Yeni PIN', p.name + ' için yeni bir PIN oluşturulacak; eski PIN çalışmayacak.', 'Oluştur', async () => {
-        const pin = R.randomPin(); p.pinHash = await R.hashPin(pin, p.id); p.mustChangePin = true; log('Hasta PIN sıfırlandı', p.accessCode); persist(); showCredentials(p, pin);
+        const pin = R.randomPin(); p.pinHash = await R.makePinHash(pin); p.mustChangePin = true; log('Hasta PIN sıfırlandı', p.accessCode); persist(); showCredentials(p, pin);
       });
     },
     'req-approve': (id) => answerReq(id, true),
     'req-reject': (id) => answerReq(id, false),
     'ask-postpone': (id) => {
       const p = currentPatient(); const e = p && p.schedule.find((x) => x.id === id); if (!e) return;
-      const f = $('form-request'); f.reset(); f.eventId.value = id; $('rq-title').textContent = e.title + ' — şu anki tarih: ' + D.formatTR(e.date);
+      const f = $('form-request'); f.reset(); f.eventId.value = id; $('rq-title').textContent = e.title + ' — şu anki tarih: ' + fmt(e.date);
       f.date.min = today(); f.date.value = D.addDays(e.date, 7); openModal('modal-request');
     },
     select: (id) => { state.selectedId = id; markDoctorRead(); render(); },
@@ -678,7 +790,7 @@
     'doc-reset-pin': (id) => {
       const d = state.doctors.find((x) => x.id === id); if (!d) return;
       confirmBox('PIN sıfırla', d.name + ' için geçici PIN oluşturulacak; doktor ilk girişte yenisini belirleyecek.', 'Sıfırla', async () => {
-        const pin = R.randomPin(); d.pinHash = await R.hashPin(pin, d.id); d.mustChangePin = true; log('Doktor PIN sıfırlandı', d.name); persist(); render(); showDoctorCredentials(d, pin);
+        const pin = R.randomPin(); d.pinHash = await R.makePinHash(pin); d.mustChangePin = true; log('Doktor PIN sıfırlandı', d.name); persist(); render(); showDoctorCredentials(d, pin);
       });
     },
     help: () => openModal('modal-help'),
@@ -692,10 +804,20 @@
     tab: (id) => { state.tab = id; render(); }
   };
 
+  /** İzinsiz işlem: oturum geçersizse (ör. doktor pasif yapıldı) çıkış yap, değilse yok say. */
+  function forbidden() {
+    if (state.session && roleNow() === 'none') { setSession(null); render(); toast('Oturumunuz artık geçerli değil. Yeniden giriş yapın.', 'warn'); }
+    else toast('Bu işlem için yetkiniz yok.', 'err');
+  }
+
   // ---------- Olay bağlama ----------
   document.addEventListener('click', (ev) => {
     const btn = ev.target.closest('[data-action]');
-    if (btn && actions[btn.dataset.action]) { ev.preventDefault(); actions[btn.dataset.action](btn.dataset.id); return; }
+    if (btn && Object.prototype.hasOwnProperty.call(actions, btn.dataset.action)) {
+      ev.preventDefault();
+      if (!R.allowed(roleNow(), btn.dataset.action)) return forbidden();
+      actions[btn.dataset.action](btn.dataset.id); return;
+    }
     const close = ev.target.closest('[data-close]');
     if (close) closeModal(close.dataset.close);
     else if (ev.target.classList.contains('modal-backdrop')) ev.target.classList.remove('open');
@@ -722,26 +844,29 @@
   });
   document.addEventListener('submit', (ev) => {
     const f = ev.target; ev.preventDefault();
+    const formName = f.dataset.form || f.id;
+    if (!R.allowed(roleNow(), formName)) return forbidden();
     if (f.id === 'form-login-doctor') {
-      const d = state.doctors.find((x) => x.id === f.doctor.value);
-      R.checkPin(f.pin.value, d.id, d.pinHash).then((ok) => { if (!ok) return toast('PIN hatalı.', 'err'); setSession({ role: 'doctor', id: d.id }); log('Giriş', ''); persist(); markDoctorRead(); render(); });
+      const d = state.doctors.find((x) => x.id === f.doctor.value && x.active); if (!d) return;
+      tryPin('doctor:' + d.id, 'Doktor: ' + d.name, f.pin.value, d).then((ok) => { f.pin.value = ''; if (!ok) return; setSession({ role: 'doctor', id: d.id }); log('Giriş', ''); persist(); markDoctorRead(); render(); });
     } else if (f.id === 'form-new-admin') {
       if (state.admins.length) return;
       const name = f.name.value.trim();
       if (!name) return toast('Ad girin.', 'warn');
       if (!R.validPin(f.pin.value)) return toast('PIN 4–6 rakamdan oluşmalı.', 'warn');
+      if (R.isWeakPin(f.pin.value)) return toast(weakPinMsg, 'warn');
       if (f.pin.value !== f.pin2.value) return toast('PIN\'ler aynı değil.', 'warn');
       const a = { id: uid('adm'), name };
-      R.hashPin(f.pin.value, a.id).then((h) => {
+      R.makePinHash(f.pin.value).then((h) => {
         a.pinHash = h; state.admins.push(a); setSession({ role: 'admin', id: a.id }); log('Yönetici hesabı oluşturuldu', name); persist(); render(); toast('Yönetici hesabı oluşturuldu.');
       });
     } else if (f.id === 'form-login-admin') {
-      const a = state.admins.find((x) => x.id === f.admin.value);
-      R.checkPin(f.pin.value, a.id, a.pinHash).then((ok) => { if (!ok) return toast('PIN hatalı.', 'err'); setSession({ role: 'admin', id: a.id }); state.adminTab = 'doctors'; log('Giriş', ''); persist(); render(); });
+      const a = state.admins.find((x) => x.id === f.admin.value); if (!a) return;
+      tryPin('admin:' + a.id, 'Yönetici: ' + a.name, f.pin.value, a).then((ok) => { f.pin.value = ''; if (!ok) return; setSession({ role: 'admin', id: a.id }); state.adminTab = 'doctors'; log('Giriş', ''); persist(); render(); });
     } else if (f.id === 'form-add-doctor') {
       const name = f.name.value.trim(); if (!name) return;
       const d = { id: uid('doc'), name, active: true, mustChangePin: true }; const pin = R.randomPin();
-      R.hashPin(pin, d.id).then((h) => {
+      R.makePinHash(pin).then((h) => {
         d.pinHash = h; state.doctors.push(d);
         // İlk doktor: önceki sürümden kalan sahipsiz hastaları üstlenir
         if (state.doctors.length === 1) state.patients.forEach((p) => { if (!p.doctorId) p.doctorId = d.id; });
@@ -759,21 +884,34 @@
         let n; try { n = R.transferPatients(state.patients, from, to); } catch (e) { return toast(e.message, 'err'); }
         log('Hasta devri', n + ' hasta: ' + fromD.name + ' → ' + toD.name); persist(); render(); toast(n + ' hasta aktarıldı.');
       });
+    } else if (f.id === 'form-backup-pass') {
+      const pass = f.pass.value;
+      if (f.mode.value === 'export') {
+        if (pass.length < S.MIN_BACKUP_PASSWORD) return toast('Parola en az ' + S.MIN_BACKUP_PASSWORD + ' karakter olmalı.', 'warn');
+        if (pass !== f.pass2.value) return toast('Parolalar aynı değil.', 'warn');
+        exportEncrypted(pass);
+      } else {
+        const text = state.pendingBackup; if (!text) return closeModal('modal-backup-pass');
+        S.decryptBackup(text, pass).then((plain) => {
+          state.pendingBackup = null; f.reset(); closeModal('modal-backup-pass'); restoreFromText(plain, false);
+        }, (e) => toast(e.message, 'err'));
+      }
     } else if (f.id === 'form-admin-settings') {
       state.settings = { clinicName: f.clinicName.value.trim(), clinicPhone: f.clinicPhone.value.trim(), guideText: f.guideText.value.trim() };
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings)); log('Klinik ayarları değişti', ''); persist(); render(); toast('Ayarlar kaydedildi.');
     } else if (f.id === 'form-login-patient') {
-      const p = R.findPatientByCode(state.patients, f.code.value);
-      const fail = () => toast('Kod veya PIN hatalı.', 'err');
-      if (!p || !p.pinHash) return fail();
-      R.checkPin(f.pin.value, p.id, p.pinHash).then((ok) => { if (!ok) return fail(); setSession({ role: 'patient', id: p.id }); log('Giriş', ''); persist(); render(); if (p.mustChangePin) toast('Hoş geldiniz. Lütfen kendi PIN\'inizi belirleyin.', 'info'); });
+      const code = String(f.code.value || '').trim().toUpperCase().slice(0, 20);
+      const p = R.findPatientByCode(state.patients, code);
+      // Kod yoksa da aynı yol izlenir: hangi kodların var olduğu dışarıdan anlaşılmasın, denemeler sayılsın
+      tryPin('patient:' + code, 'Hasta kodu: ' + code, f.pin.value, p).then((ok) => { f.pin.value = ''; if (!ok || !p) return; setSession({ role: 'patient', id: p.id }); log('Giriş', ''); persist(); render(); if (p.mustChangePin) toast('Hoş geldiniz. Lütfen kendi PIN\'inizi belirleyin.', 'info'); });
     } else if (f.id === 'form-set-pin') {
       const p = isDoctor() ? me() : currentPatient(); if (!p) return;
       if (!R.validPin(f.pin.value)) return toast('PIN 4–6 rakamdan oluşmalı.', 'warn');
+      if (R.isWeakPin(f.pin.value)) return toast(weakPinMsg, 'warn');
       if (f.pin.value !== f.pin2.value) return toast('PIN\'ler aynı değil.', 'warn');
       R.checkPin(f.pin.value, p.id, p.pinHash).then(async (same) => {
         if (same) return toast('Geçici PIN\'den farklı bir PIN seçin.', 'warn');
-        p.pinHash = await R.hashPin(f.pin.value, p.id); p.mustChangePin = false; log('PIN belirlendi', ''); persist(); render(); toast('PIN\'iniz kaydedildi.');
+        p.pinHash = await R.makePinHash(f.pin.value); p.mustChangePin = false; log('PIN belirlendi', ''); persist(); render(); toast('PIN\'iniz kaydedildi.');
       });
     } else if (f.id === 'form-request') {
       const p = currentPatient();
@@ -800,11 +938,13 @@
     else if (f.id === 'form-edit-event') saveEvent();
     else if (f.id === 'form-add-event') {
       const p = selected(); const kind = f.kind.value;
+      if (!D.isValidISO(f.date.value)) return toast('Geçerli bir tarih girin.', 'err');
       p.schedule.push({ id: uid('man'), kind, title: f.title.value.trim(), group: 'Ek işlem', month: 0, order: isControl(kind) ? 1 : 2, date: f.date.value, status: 'planned', result: '', note: f.note.value.trim() });
       P.sortSchedule(p.schedule); persist(); closeModal('modal-add-event'); render(); toast('İşlem eklendi.');
     } else if (f.id === 'form-symptom') {
       const items = Array.from(f.querySelectorAll('input[name="sym"]:checked')).map((c) => c.value);
       if (!items.length && !f.note.value.trim()) return toast('Bir belirti seçin veya not yazın.', 'warn');
+      if (f.date.value && !D.isValidISO(f.date.value)) return toast('Geçerli bir tarih girin.', 'err');
       const isUrgent = items.some((i) => URGENT.includes(i));
       selected().symptoms.unshift({ id: uid('sym'), date: f.date.value || today(), items, note: f.note.value.trim(), isUrgent, seenByDoctor: false, source: f.source.value });
       persist(); closeModal('modal-symptom'); render(); toast(isUrgent ? 'Kırmızı bayrak kaydedildi: BCG ertelenmeli.' : 'Yan etki kaydedildi.', isUrgent ? 'err' : 'ok');
@@ -818,6 +958,14 @@
   $('sym-list').innerHTML = '<div class="text-xs font-bold text-muted mb-2">HAFİF</div>' + MILD.map((s) => '<label class="sym-label"><input type="checkbox" name="sym" value="' + esc(s) + '"> ' + esc(s) + '</label>').join('') +
     '<div class="text-xs font-bold mt-3 mb-2" style="color:var(--danger)">KIRMIZI BAYRAK</div>' + URGENT.map((s) => '<label class="sym-label urgent"><input type="checkbox" name="sym" value="' + esc(s) + '"> ' + esc(s) + '</label>').join('');
   $('np-stage').innerHTML = P.STAGES.map((s) => '<option' + (s === 'T1 HG/G3' ? ' selected' : '') + '>' + esc(s) + '</option>').join('');
+
+  let lastTouch = 0;
+  ['click', 'keydown', 'input', 'touchstart', 'scroll'].forEach((t) => document.addEventListener(t, () => {
+    if (!state.session) return;
+    const now = Date.now(); if (now - lastTouch < 5000) return; lastTouch = now; state.idleWarned = false; touch();
+  }, { capture: true, passive: true }));
+  setInterval(checkIdle, 15000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkIdle(); });
 
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
   boot();

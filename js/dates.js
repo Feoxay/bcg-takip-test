@@ -33,9 +33,9 @@
     return Math.round((parseLocalDate(toISOStr) - parseLocalDate(fromISO)) / 86400000);
   }
   function formatTR(iso) {
-    if (!iso) return '-';
-    const p = String(iso).split('-');
-    return p.length === 3 ? p[2] + '.' + p[1] + '.' + p[0] : String(iso);
+    if (!isValidISO(iso)) return '-'; // tarih değilse metni asla olduğu gibi döndürme (XSS)
+    const p = iso.split('-');
+    return p[2] + '.' + p[1] + '.' + p[0];
   }
 
   const api = { parseLocalDate, toISO, isValidISO, todayISO, addDays, addMonths, diffDays, formatTR };
